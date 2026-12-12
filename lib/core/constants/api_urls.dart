@@ -1,5 +1,5 @@
 class ApiUrls {
-  static const baseURL = "https://badc-pump-management-smz6yhq6nq-el.a.run.app";
+  static const baseURL = "https://badc-pump-management-502097255820.asia-south1.run.app";
   //static const baseURL = "http://localhost:8080";
 
   static const register = '$baseURL/api/v1/auth/register';

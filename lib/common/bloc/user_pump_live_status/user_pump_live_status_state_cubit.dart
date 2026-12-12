@@ -19,4 +19,8 @@ class PumpLiveStatusCubit extends Cubit<PumpLiveStatusState> {
       emit(PumpLiveStatusErrorState(errorMessage: e.toString()));
     }
   }
+
+  void updateStatus(dynamic data) {
+    emit(PumpLiveStatusLoadedState(data: data));
+  }
 }
