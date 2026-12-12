@@ -1,11 +1,18 @@
-// pump_live_status_screen.dart
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:demo_app/core/session/credentials_manager.dart';
+import 'package:demo_app/data/models/pump_execution_payload.dart';
+import 'package:demo_app/data/models/pump_execution_request_type.dart';
 import 'package:demo_app/data/models/user_info.dart';
+import 'package:demo_app/domain/usecases/pump_station_execution_request.dart';
 import 'package:demo_app/service_locator.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
+import 'package:mqtt_client/mqtt_client.dart';
+import 'package:mqtt_client/mqtt_server_client.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../common/bloc/user_pump_live_status/user_pump_live_status_state.dart';
 import '../common/bloc/user_pump_live_status/user_pump_live_status_state_cubit.dart';
@@ -134,7 +141,7 @@ class _PumpLiveStatusScreenState extends State<PumpLiveStatusScreen>
                 }
                 if (state is PumpLiveStatusLoadedState) {
                   if (!state.data.running) return const _NotRunningView();
-                  return _LiveView(data: state.data);
+                  return _LiveView(data: state.data, userId: widget.userData.id);
                 }
                 return const _CenteredLoader();
               },
@@ -150,8 +157,9 @@ class _PumpLiveStatusScreenState extends State<PumpLiveStatusScreen>
 
 class _LiveView extends StatefulWidget {
   final PumpLiveStatusResponse data;
+  final int userId;
 
-  const _LiveView({required this.data});
+  const _LiveView({required this.data, required this.userId});
 
   @override
   State<_LiveView> createState() => _LiveViewState();
@@ -173,6 +181,9 @@ class _LiveViewState extends State<_LiveView> {
   String _currentTierLabel = 'Tier 1';
   double _currentRate = 0;
 
+  DateTime? _scheduledStopTime;
+  bool _isStopping = false;
+
   static const _surface = Color(0xFFFFFFFF);
   static const _brand = Color(0xFF3182CE);
   static const _success = Color(0xFF10B981);
@@ -191,10 +202,51 @@ class _LiveViewState extends State<_LiveView> {
     _currentRate = _rateFor(_tierUsedAtMount);
     _currentBalance = _creditAtMount;
 
+    _loadScheduledStopTime();
+
     _tick();
     _ticker = Timer.periodic(const Duration(milliseconds: 1000), (_) {
       if (mounted) _tick();
     });
+  }
+
+  String get _prefsKey {
+    final stationId = widget.data.userTier?.pumpStationId ?? 0;
+    return 'scheduled_stop_time_$stationId';
+  }
+
+  Future<void> _loadScheduledStopTime() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final storedIso = prefs.getString(_prefsKey);
+      if (storedIso != null) {
+        final parsed = DateTime.parse(storedIso);
+        if (parsed.isAfter(DateTime.now())) {
+          if (mounted) {
+            setState(() {
+              _scheduledStopTime = parsed;
+            });
+          }
+        } else {
+          await prefs.remove(_prefsKey);
+        }
+      }
+    } catch (e) {
+      debugPrint('Error loading scheduled stop time: $e');
+    }
+  }
+
+  Future<void> _saveScheduledStopTime(DateTime? time) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (time == null) {
+        await prefs.remove(_prefsKey);
+      } else {
+        await prefs.setString(_prefsKey, time.toIso8601String());
+      }
+    } catch (e) {
+      debugPrint('Error saving scheduled stop time: $e');
+    }
   }
 
   @override
@@ -270,7 +322,16 @@ class _LiveViewState extends State<_LiveView> {
   void _tick() {
     if (_frozen) return;
 
-    final secs = (DateTime.now().difference(_mountTime).inMilliseconds / 1000.0)
+    final now = DateTime.now();
+
+    // Check if scheduled stop time reached
+    if (_scheduledStopTime != null && !_isStopping) {
+      if (!now.isBefore(_scheduledStopTime!)) {
+        _stopPump();
+      }
+    }
+
+    final secs = (now.difference(_mountTime).inMilliseconds / 1000.0)
         .clamp(0.0, double.infinity);
 
     final tierUsedNow =
@@ -305,6 +366,224 @@ class _LiveViewState extends State<_LiveView> {
     });
   }
 
+  Future<void> _publishMqttStop(int stationId) async {
+    try {
+      const broker = 'f243f2652cba47c98eafc4c61bd2b618.s1.eu.hivemq.cloud';
+      const port = 8883;
+      const username = 'tuheen.badc';
+      const password = 'rafu@12Rakin@9';
+      final topic = 'pump/control/$stationId';
+      final clientId = 'flutter-live-stop-${DateTime.now().millisecondsSinceEpoch}';
+
+      final client = MqttServerClient.withPort(broker, clientId, port);
+      client.secure = true;
+      client.useWebSocket = false;
+      client.setProtocolV311();
+      client.keepAlivePeriod = 30;
+      client.onBadCertificate = (dynamic cert) => true;
+
+      final credentials = serviceLocator<CredentialsManager>();
+      final connMsg = MqttConnectMessage()
+          .withClientIdentifier(clientId)
+          .authenticateAs(username, password)
+          .startClean();
+      client.connectionMessage = connMsg;
+
+      await client.connect();
+
+      final Map<String, String> payloadMap = {
+        "phone": credentials.phone,
+        "password": credentials.password,
+        "action": "STOP"
+      };
+      final jsonPayload = jsonEncode(payloadMap);
+
+      final builder = MqttClientPayloadBuilder();
+      builder.addString(jsonPayload);
+      client.publishMessage(topic, MqttQos.atLeastOnce, builder.payload!, retain: true);
+
+      await Future.delayed(const Duration(milliseconds: 500));
+      client.disconnect();
+    } catch (e) {
+      debugPrint('MQTT Live Stop Error: $e');
+    }
+  }
+
+  Future<void> _stopPump() async {
+    if (_isStopping) return;
+    setState(() => _isStopping = true);
+
+    final stationId = widget.data.userTier?.pumpStationId;
+    if (stationId == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Unable to identify pump station for stopping.'),
+            backgroundColor: _danger,
+          ),
+        );
+        setState(() => _isStopping = false);
+      }
+      return;
+    }
+
+    // Send MQTT STOP signal to physical pump hardware
+    await _publishMqttStop(stationId);
+
+    // Also submit STOP request to HTTP API backend
+    final result = await serviceLocator<PumpStationExecutionUseCase>().call(
+      param: PumpExecutionPayload(
+        pumpStationId: stationId,
+        type: PumpExecutionRequestType.STOP,
+      ),
+    );
+
+    if (mounted) {
+      result.fold(
+        (error) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Failed to stop pump: $error'),
+              backgroundColor: _danger,
+            ),
+          );
+          setState(() => _isStopping = false);
+        },
+        (data) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Pump stopped successfully!'),
+              backgroundColor: _success,
+            ),
+          );
+          _ticker?.cancel();
+          _saveScheduledStopTime(null);
+          setState(() {
+            _frozen = true;
+            _scheduledStopTime = null;
+            _isStopping = false;
+          });
+
+          // Immediately update Cubit state with running = false so screen shows NotRunningView
+          final stoppedData = PumpLiveStatusResponse(
+            availableCredit: widget.data.availableCredit,
+            userTier: widget.data.userTier,
+            waterPricing: widget.data.waterPricing,
+            startTime: null,
+            running: false,
+          );
+          if (mounted) {
+            context.read<PumpLiveStatusCubit>().updateStatus(stoppedData);
+          }
+        },
+      );
+    }
+  }
+
+  void _showTimerDialog() {
+    final textController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: const Text(
+            'Set Stop Timer',
+            style: TextStyle(fontWeight: FontWeight.w700, color: _textPrimary),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Enter duration in minutes after which the pump should stop:',
+                style: TextStyle(fontSize: 13, color: _textSecondary),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: textController,
+                keyboardType: TextInputType.number,
+                autofocus: true,
+                decoration: InputDecoration(
+                  labelText: 'Minutes',
+                  hintText: 'e.g., 10',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel', style: TextStyle(color: _textSecondary)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _brand,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              onPressed: () {
+                final input = textController.text.trim();
+                final minutes = int.tryParse(input);
+                if (minutes == null || minutes < 0) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Please enter a valid number of minutes (0 or more).'),
+                      backgroundColor: _danger,
+                    ),
+                  );
+                  return;
+                }
+
+                Navigator.of(context).pop();
+
+                if (minutes == 0) {
+                  setState(() {
+                    _scheduledStopTime = null;
+                  });
+                  _saveScheduledStopTime(null);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Scheduled stop timer cancelled.'),
+                      backgroundColor: _warning,
+                    ),
+                  );
+                  return;
+                }
+
+                final scheduledTime = DateTime.now().add(Duration(minutes: minutes));
+                setState(() {
+                  _scheduledStopTime = scheduledTime;
+                });
+                _saveScheduledStopTime(scheduledTime);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      'Pump scheduled to stop in $minutes minutes at ${DateFormat('hh:mm:ss a').format(scheduledTime)}',
+                    ),
+                    backgroundColor: _success,
+                  ),
+                );
+              },
+              child: const Text('Submit'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   // ── Formatters ────────────────────────────────────────────────────────────
 
   String get _elapsedStr {
@@ -332,6 +611,12 @@ class _LiveViewState extends State<_LiveView> {
         children: [
           _timerCard(),
           const SizedBox(height: 12),
+          _actionButtonsCard(),
+          if (_scheduledStopTime != null) ...[
+            const SizedBox(height: 12),
+            _scheduledStopCard(),
+          ],
+          const SizedBox(height: 12),
           Row(
             children: [
               Expanded(
@@ -355,6 +640,7 @@ class _LiveViewState extends State<_LiveView> {
               ),
             ],
           ),
+
           const SizedBox(height: 12),
           Row(
             children: [
@@ -423,21 +709,154 @@ class _LiveViewState extends State<_LiveView> {
 
   // ── Sub-widgets ───────────────────────────────────────────────────────────
 
+  Widget _actionButtonsCard() {
+    return Row(
+      children: [
+        Expanded(
+          child: ElevatedButton.icon(
+            onPressed: _isStopping ? null : _stopPump,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _danger,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              elevation: 0,
+            ),
+            icon: _isStopping
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      color: Colors.white,
+                      strokeWidth: 2,
+                    ),
+                  )
+                : const Icon(Icons.stop, size: 20),
+            label: Text(
+              _isStopping ? 'Stopping...' : 'Stop Pump',
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+            ),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: ElevatedButton.icon(
+            onPressed: _showTimerDialog,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _warning,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              elevation: 0,
+            ),
+            icon: const Icon(Icons.timer, size: 20),
+            label: Text(
+              _scheduledStopTime != null ? 'Edit Timer' : 'Set Timer',
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _scheduledStopCard() {
+    if (_scheduledStopTime == null) return const SizedBox.shrink();
+
+    final diffInSecs = _scheduledStopTime!.difference(DateTime.now()).inSeconds;
+    final remainingSecs = diffInSecs > 0 ? diffInSecs : 0;
+    final m = (remainingSecs ~/ 60).toString().padLeft(2, '0');
+    final s = (remainingSecs % 60).toString().padLeft(2, '0');
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: _warning.withOpacity(0.1),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _warning.withOpacity(0.3)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.schedule, color: _warning, size: 22),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Scheduled Stop Active',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: _warning,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Will stop at ${DateFormat('hh:mm:ss a').format(_scheduledStopTime!)} (in $m:$s)',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: _textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close, color: _danger, size: 20),
+            onPressed: () {
+              setState(() => _scheduledStopTime = null);
+              _saveScheduledStopTime(null);
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Scheduled stop timer cancelled.'),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _timerCard() {
     final stationName = widget.data.userTier?.pumpStationName;
+    final isScheduled = _scheduledStopTime != null;
+
+    final diffInSecs = isScheduled
+        ? _scheduledStopTime!.difference(DateTime.now()).inSeconds
+        : 0;
+    final remainingSecs = diffInSecs > 0 ? diffInSecs : 0;
+    final remH = remainingSecs ~/ 3600;
+    final remM = (remainingSecs % 3600) ~/ 60;
+    final remS = remainingSecs % 60;
+    final countdownStr = remH > 0
+        ? '${remH.toString().padLeft(2, '0')}:${remM.toString().padLeft(2, '0')}:${remS.toString().padLeft(2, '0')}'
+        : '${remM.toString().padLeft(2, '0')}:${remS.toString().padLeft(2, '0')}';
+
+    final gradientColors = isScheduled
+        ? const [Color(0xFFDD6B20), Color(0xFFD69E2E)]
+        : const [Color(0xFF2B6CB0), Color(0xFF3182CE)];
+    final shadowColor = isScheduled ? _warning : _brand;
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF2B6CB0), Color(0xFF3182CE)],
+        gradient: LinearGradient(
+          colors: gradientColors,
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
         borderRadius: BorderRadius.circular(16),
         boxShadow: [
           BoxShadow(
-            color: _brand.withOpacity(0.35),
+            color: shadowColor.withOpacity(0.35),
             blurRadius: 16,
             offset: const Offset(0, 6),
           ),
@@ -445,9 +864,9 @@ class _LiveViewState extends State<_LiveView> {
       ),
       child: Column(
         children: [
-          const Text(
-            'PUMP RUNNING FOR',
-            style: TextStyle(
+          Text(
+            isScheduled ? 'SCHEDULED STOP IN' : 'PUMP RUNNING FOR',
+            style: const TextStyle(
               fontSize: 10,
               fontWeight: FontWeight.w700,
               letterSpacing: 1.5,
@@ -456,7 +875,7 @@ class _LiveViewState extends State<_LiveView> {
           ),
           const SizedBox(height: 6),
           Text(
-            _elapsedStr,
+            isScheduled ? countdownStr : _elapsedStr,
             style: const TextStyle(
               fontSize: 38,
               fontWeight: FontWeight.w800,
@@ -467,9 +886,11 @@ class _LiveViewState extends State<_LiveView> {
           ),
           const SizedBox(height: 4),
           Text(
-            _elapsed.inHours > 0
-                ? '${_elapsed.inHours}h ${_elapsed.inMinutes.remainder(60)}m ${_elapsed.inSeconds.remainder(60)}s'
-                : '${_elapsed.inMinutes}m ${_elapsed.inSeconds.remainder(60)}s elapsed',
+            isScheduled
+                ? 'Will stop at ${DateFormat('hh:mm:ss a').format(_scheduledStopTime!)} • Elapsed: $_elapsedStr'
+                : (_elapsed.inHours > 0
+                    ? '${_elapsed.inHours}h ${_elapsed.inMinutes.remainder(60)}m ${_elapsed.inSeconds.remainder(60)}s'
+                    : '${_elapsed.inMinutes}m ${_elapsed.inSeconds.remainder(60)}s elapsed'),
             style: const TextStyle(
               fontSize: 12,
               color: Colors.white60,

@@ -7,6 +7,9 @@ import 'package:demo_app/data/models/credit_info.dart';
 import 'package:demo_app/data/models/pump_live_status_model.dart';
 import 'package:demo_app/data/models/pump_station_histories.dart';
 import 'package:demo_app/data/models/single_pump_station_history_criteria.dart';
+import 'package:demo_app/data/models/electricity_history.dart';
+import 'package:demo_app/data/models/electricity_history_criteria.dart';
+import 'package:demo_app/domain/usecases/electricity_history.dart';
 import 'package:demo_app/domain/usecases/pump_live_status.dart';
 import 'package:demo_app/domain/usecases/single_pump_station_history.dart';
 import 'package:demo_app/domain/usecases/user_credit.dart';
@@ -161,12 +164,57 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
     }
   }
 
+  void _publishAction(String action) {
+    if (!isConnected) return;
+    final credentials = serviceLocator<CredentialsManager>();
+
+    final Map<String, String> payloadMap = {
+      "phone": credentials.phone,
+      "password": credentials.password,
+      "action": action
+    };
+    final String jsonPayload = jsonEncode(payloadMap);
+
+    final builder = MqttClientPayloadBuilder();
+    builder.addString(jsonPayload);
+    client.publishMessage(topic, MqttQos.atLeastOnce, builder.payload!, retain: true);
+  }
+
+  Future<bool> _checkPower() async {
+    final dartz.Either electricityResult =
+        await serviceLocator<ElectricityHistoryUseCase>().call(
+          param: ElectricityHistoryCriteria(
+            pumpStationId: widget.pumpId,
+            page: 0,
+            size: 20,
+          ),
+        );
+
+    return electricityResult.fold(
+      (error) => true,
+      (data) {
+        if (data is ElectricityStatusHistoryResponse &&
+            data.historyList.isNotEmpty) {
+          final now = DateTime.now();
+          final validStatus = data.historyList.where((item) {
+            return !item.loggedAt.isAfter(now);
+          }).toList();
+
+          if (validStatus.isNotEmpty) {
+            return validStatus.first.isFullPower;
+          }
+        }
+        return true;
+      },
+    );
+  }
+
   void sendCommand(String action) async {
     if (!isConnected) return;
 
     final credentials = serviceLocator<CredentialsManager>();
 
-    // 1. If user clicks START, check status from cloud (PumpLiveStatus)
+    // 1. If user clicks START, perform multi-step validation
     if (action == 'START') {
       setState(() => statusMessage = 'Checking Status...');
 
@@ -175,16 +223,7 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
       bool? isCurrentlyRunning;
       
       liveStatusResult.fold(
-        (error) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Communication Error'),
-                backgroundColor: Colors.red,
-              ),
-            );
-          }
-        },
+        (error) {},
         (data) {
           if (data is PumpLiveStatusResponse) {
             isCurrentlyRunning = data.running;
@@ -192,17 +231,10 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
         },
       );
 
-      if (isCurrentlyRunning == null) {
-        if (mounted) setState(() => statusMessage = 'Connected');
-        return;
-      }
-
-      if (isCurrentlyRunning!) {
+      if (isCurrentlyRunning == true) {
         if (mounted) {
           setState(() {
             statusMessage = 'Connected';
-            // Removed automatic pumpOn = true to keep UI in local state
-            // if the server still reports it as running after a quick stop
           });
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -214,7 +246,36 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
         return;
       }
 
-      // 1.1 If stopped, check history for cooldown (30s)
+      // 1.1 Check initial electricity status
+      bool isPowerAvailable = await _checkPower();
+
+      if (!isPowerAvailable) {
+        // Power is OFF - send WAKEUP signal and wait 15 seconds to re-check
+        if (mounted) setState(() => statusMessage = 'Waking up ESP32 (15s)...');
+        _publishAction('WAKEUP');
+
+        await Future.delayed(const Duration(seconds: 15));
+
+        if (mounted) setState(() => statusMessage = 'Re-checking Electricity Status...');
+        isPowerAvailable = await _checkPower();
+
+        if (!isPowerAvailable) {
+          if (mounted) {
+            setState(() => statusMessage = 'Connected');
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Please wait for electricity. All 3 phases must be available.',
+                ),
+                backgroundColor: Colors.orange,
+              ),
+            );
+          }
+          return;
+        }
+      }
+
+      // 1.2 If stopped, check history for cooldown (30s)
       final dartz.Either historyResult = await serviceLocator<SinglePumpStationHistoryUseCase>().call(
         param: SinglePumpStationHistoryParam(
           page: 0,
@@ -228,16 +289,7 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
       bool historySuccess = false;
       
       historyResult.fold(
-        (error) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Communication Error'),
-                backgroundColor: Colors.red,
-              ),
-            );
-          }
-        },
+        (error) {},
         (data) {
           historySuccess = true;
           if (data is PumpStationHistoryResponse && data.historyList.isNotEmpty) {
@@ -264,8 +316,8 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
         // Use the maximum of what the server says and how long we've been waiting since we first saw it
         final elapsedSeconds = serverElapsed > localWaitElapsed ? serverElapsed : localWaitElapsed;
 
-        if (elapsedSeconds < 30) {
-          final remaining = 30 - elapsedSeconds;
+        if (elapsedSeconds < 15) {
+          final remaining = 15 - elapsedSeconds;
 
           if (mounted) {
             setState(() => statusMessage = 'Connected');
@@ -280,7 +332,7 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
         }
       }
 
-      // Check user balance before starting
+      // 1.3 Check user balance before starting
       final dartz.Either balanceResult = await serviceLocator<UserCreditUseCase>().call();
       bool hasBalance = false;
       balanceResult.fold(
@@ -325,24 +377,15 @@ class _MqttControlScreenState extends State<MqttControlScreen> {
       }
     }
 
-    // Create JSON payload for IoT MQTT Panel using logged-in user credentials
-    final Map<String, String> payloadMap = {
-      "phone": credentials.phone,
-      "password": credentials.password,
-      "action": action
-    };
-    final String jsonPayload = jsonEncode(payloadMap);
-
-    final builder = MqttClientPayloadBuilder();
-    builder.addString(jsonPayload);
-    client.publishMessage(topic, MqttQos.atLeastOnce, builder.payload!, retain: true);
+    // Finally send the original START or STOP action
+    _publishAction(action);
     
     // Update local state immediately
     setState(() {
       pumpOn = (action == 'START');
       if (action == 'START') {
         startedByPhone = credentials.phone;
-      } else {
+      } else if (action == 'STOP') {
         startedByPhone = null;
       }
     });

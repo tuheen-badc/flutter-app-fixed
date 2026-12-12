@@ -448,8 +448,12 @@ class _PumpStationControlContentState extends State<PumpStationControlContent> {
   }
 
   Widget _buildStationCard(BuildContext context, PumpStationItem station) {
-    // Priority 1: Check backend persistent state
-    final hasBackendPendingRequest = station.pendingRequestType != null;
+    // Priority 1: Check backend persistent state (ignore obsolete pending requests)
+    final isObsoleteBackendPending =
+        (station.pendingRequestType == PumpExecutionRequestType.STOP && !station.running) ||
+        (station.pendingRequestType == PumpExecutionRequestType.START && station.running);
+    final hasBackendPendingRequest =
+        station.pendingRequestType != null && !isObsoleteBackendPending;
     final backendRequestedAt = station.requestedAt;
     final backendPendingType = station.pendingRequestType;
 
@@ -909,7 +913,7 @@ class _ControlButton extends StatelessWidget {
         return SizedBox(
           width: double.infinity,
           child: ElevatedButton(
-            onPressed: (isLoading || hasPendingRequest) ? null : onPressed,
+            onPressed: isLoading ? null : onPressed,
             style: ElevatedButton.styleFrom(
               backgroundColor: station.running
                   ? const Color(0xFFEF4444)

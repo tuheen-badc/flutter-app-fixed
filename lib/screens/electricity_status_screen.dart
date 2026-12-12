@@ -522,7 +522,7 @@ class _StationStatusCardState extends State<_StationStatusCard> {
       param: ElectricityHistoryCriteria(
         pumpStationId: widget.station.id,
         page: 0,
-        size: 1,
+        size: 20, // Fetch batch to filter future data
       ),
     );
 
@@ -534,8 +534,14 @@ class _StationStatusCardState extends State<_StationStatusCard> {
         }),
         (response) {
           final history = response as ElectricityStatusHistoryResponse;
+          final now = DateTime.now();
+          // Filter out future data
+          final validHistory = history.historyList.where((item) {
+            return !item.loggedAt.isAfter(now);
+          }).toList();
+
           setState(() {
-            latestStatus = history.historyList.isNotEmpty ? history.historyList.first : null;
+            latestStatus = validHistory.isNotEmpty ? validHistory.first : null;
             isLoading = false;
           });
         },
